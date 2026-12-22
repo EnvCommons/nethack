@@ -28,7 +28,6 @@ async def smoke_test():
     task = train_tasks[0]
     print(f"\nUsing task: {task}")
     env = NetHackEnvironment(task_spec=task)
-    await env.setup()
 
     # 4. Get prompt
     prompt = await env.get_prompt()

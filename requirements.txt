@@ -1,4 +1,4 @@
-openreward
+openreward>=0.1.176
 nle>=1.0.0
 gymnasium
 numpy

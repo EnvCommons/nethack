@@ -1,7 +1,9 @@
+import hashlib
+from typing import Any, List, Mapping
+
 import gymnasium as gym
 import nle  # noqa: F401 - registers NetHack environments
 import numpy as np
-from typing import List
 from pydantic import BaseModel
 
 from openreward.environments import (
@@ -193,11 +195,16 @@ class NetHackEnvironment(Environment):
         super().__init__(task_spec)
         self.config = TaskSpec.model_validate(task_spec)
         self.env = self._make_env()
-        obs, _info = self.env.reset(seed=self.config.seed)
+        # NetHack takes its seeds here: reset(seed=...) only seeds gymnasium's own generator, and left the
+        # game on random seeds. reseed=False keeps the whole game a function of the task's seed and the
+        # keys sent, so a task is one fixed dungeon and restore_state can replay a game.
+        self.env.unwrapped.seed(core=self.config.seed, disp=self.config.seed, reseed=False)
+        obs, _info = self.env.reset()
         self.current_obs = obs
         self.current_score = int(obs["blstats"][9])
         self.step_count = 0
         self.game_over = False
+        self.keys: list[int] = []      # every action index sent to the game, in order
 
     @staticmethod
     def _make_env():
@@ -217,6 +224,38 @@ class NetHackEnvironment(Environment):
                 "tty_chars", "tty_colors", "tty_cursor", "misc",
             ),
         )
+
+    def _advance(self, action_index: int) -> tuple[float, int, bool, bool]:
+        """Send one action to the game. Returns (reward, score delta, terminated, truncated)."""
+        obs, reward, terminated, truncated, _info = self.env.step(action_index)
+        self.keys.append(action_index)
+        self.step_count += 1
+        self.current_obs = obs
+        new_score = int(obs["blstats"][9])
+        score_delta = new_score - self.current_score
+        self.current_score = new_score
+        if terminated or truncated:
+            self.game_over = True
+        return float(reward), score_delta, bool(terminated), bool(truncated)
+
+    def _digest(self) -> str:
+        """A fingerprint of what the player sees: the screen and the status line."""
+        obs = self.current_obs
+        return hashlib.sha1(np.ascontiguousarray(obs["tty_chars"]).tobytes()
+                            + np.ascontiguousarray(obs["blstats"]).tobytes()).hexdigest()
+
+    async def fork_state(self) -> dict[str, Any]:
+        """The game runs in this process and NLE cannot copy it, so a fork carries the keys sent so far."""
+        return {"keys": list(self.keys), "digest": self._digest()}
+
+    async def restore_state(self, state: Mapping[str, Any]) -> None:
+        """Replay the parent's keys in the fresh game __init__ started from the same seed."""
+        for action_index in state["keys"]:
+            self._advance(action_index)
+        if self._digest() != state["digest"]:
+            # NetHack reads the real date (phase of the moon, Friday the 13th), so a replay on another
+            # day can part from the original game.
+            raise RuntimeError(f"replaying {len(state['keys'])} keys did not reproduce the parent's game")
 
     async def teardown(self):
         if self.env is not None:
@@ -346,17 +385,10 @@ Begin playing. Think carefully about your strategy before each action."""
                 finished=False,
             )
 
-        obs, reward, terminated, truncated, info = self.env.step(action_index)
-        self.step_count += 1
-        self.current_obs = obs
-
-        new_score = int(obs["blstats"][9])
-        score_delta = new_score - self.current_score
-        self.current_score = new_score
-
+        reward, score_delta, terminated, truncated = self._advance(action_index)
+        obs = self.current_obs
+        new_score = self.current_score
         finished = terminated or truncated
-        if finished:
-            self.game_over = True
 
         obs_text = self._format_observation(obs)
         display_parts = [obs_text]
@@ -384,9 +416,9 @@ Begin playing. Think carefully about your strategy before each action."""
                 "hp_max": int(obs["blstats"][11]),
                 "depth": int(obs["blstats"][12]),
                 "time": int(obs["blstats"][20]),
-                "reward": float(reward),
+                "reward": reward,
             },
-            reward=float(reward),
+            reward=reward,
             finished=finished,
         )
 
